@@ -1,0 +1,471 @@
+---
+title: "PROJEKT WDAN"
+author: "Mikołaj Witos, Karolina Pieńczak"
+date: "2025-12-26"
+output: html_document
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1.ZBIERANIE DANYCH
+
+```{r}
+library(dplyr)
+library(ggplot2)
+library(reshape2)
+library(cluster)
+
+mieszkania=read.csv("C:\\Users\\adh45\\OneDrive\\Pulpit\\PROJEKT WDAN\\apartments_pl_2024_06.csv",sep = ',',stringsAsFactors = TRUE)
+
+```
+
+# 2.PRZYGOTOWYWANIE DANYCH
+
+Usuńmy ID oferty i zobaczmy co mamy za pomocą summary
+
+```{r}
+mieszkania
+
+
+mieszkania=mieszkania[-1]
+
+table(mieszkania$city)
+
+summary(mieszkania)
+
+
+```
+
+## Usunięcie NA oraz duplikatów
+
+Trochę NA jest nawet. Zróby tak:
+
+rok budowy - średnie wartości dla z podziałem na typy budynków,
+kamiennice będą starsze, bloki mieszkalne budowano za prl, apartamenty
+to era postkomuny.
+
+floor raczej zwykłe średnie dadzą radę z podzia z podziałm na typ
+budynku
+
+floorcount i distance usune po prostu
+
+usuńmy też duplikaty - prawdopodbnie było wiele ofert na jedno mieskanie na roznych portalach
+
+```{r}
+cmieszkania=mieszkania[!is.na(mieszkania$floorCount),]
+cmieszkania=cmieszkania[!is.na(cmieszkania$schoolDistance),]
+cmieszkania=cmieszkania[!is.na(cmieszkania$clinicDistance),]
+cmieszkania=cmieszkania[!is.na(cmieszkania$postOfficeDistance),]
+cmieszkania=cmieszkania[!is.na(cmieszkania$kindergartenDistance),]
+cmieszkania=cmieszkania[!is.na(cmieszkania$restaurantDistance),]
+cmieszkania=cmieszkania[!is.na(cmieszkania$collegeDistance),]
+cmieszkania=cmieszkania[!is.na(cmieszkania$pharmacyDistance),]
+
+
+paste('Duplikaty', sum(duplicated(cmieszkania)))
+
+cmieszkania=distinct(cmieszkania)
+paste('Duplikaty', sum(duplicated(cmieszkania)))
+
+
+nrow(mieszkania)-nrow(cmieszkania)
+
+table(mieszkania$city)
+table(cmieszkania$city)
+
+```
+
+Usunałem łącznie około  1026 danych co stanowi mniej niż 5% zawartosci
+datasetu
+
+Resztę NA (rok, piętro) nie usuniemy tylko zastapimy średnimi - dalsze usuwanie może spowodować zbyt dużą utratę danych
+
+```{r}
+
+ave_bY=ave(cmieszkania$buildYear,cmieszkania$type,FUN = function(x) round(mean(x,na.rm=TRUE)))
+ave_floor=ave(cmieszkania$floor,cmieszkania$type, FUN = function(x) round(mean(x,na.rm=TRUE)))
+
+cmieszkania=cmieszkania%>%
+  mutate(buildYear = ifelse(is.na(buildYear),ave_bY,buildYear))
+
+
+cmieszkania=cmieszkania%>%
+  mutate(floor = ifelse(is.na(floor),ave_floor,floor))
+
+table(ave_bY)
+table(ave_floor)
+
+```
+##Outliers
+
+Zlogarytmowałem, gdyż bardzo słabo było widać logkolwiek na box plot.
+
+```{r}
+
+
+kolumnyliczb= cmieszkania[sapply(cmieszkania, is.numeric)]
+
+
+boxplot(log(kolumnyliczb), main = "Możliwe outliery", col= rainbow(ncol(kolumnyliczb)),las=2)
+
+
+
+```
+Widać na większosci że rozkłady mają ciężkie ogony - lattitude,longitude oraz build year są nie wielkie, co ma sens ze wzgledu na nieduże rozmiary Polski oraz to iż najstarsze mieszkanie pochodzi z 1850 roku,  wiec roznice logarytmiczne miedzy najstarszym a najmniejszy będą niewielkie
+
+
+```{r}
+nkl= names( cmieszkania[sapply(cmieszkania, is.numeric)])
+
+for (col in nkl) {
+  x = cmieszkania[[col]]
+
+  Q1 = quantile(x, 0.25, na.rm = TRUE)
+  Q3 = quantile(x, 0.75, na.rm = TRUE)
+  IQR_val = Q3 - Q1
+  
+  outliers = cmieszkania[x < (Q1 - 1.5 * IQR_val) | x > (Q3 + 1.5 * IQR_val), ]
+  
+  cat(col, ": ", nrow(outliers), " outliers\n")
+}
+```
+Bardzo duża liczba outlierów niekiedy przekraczajaca nawet 12 procent wstępnie oczyszczonego datasetu 'cmieszkania'. Będziemy to standaryzować. Rozkład prawdopodobnie ma grube ogony
+
+Zmieńmy może jeszcze type mieszkania '' na 'other'
+
+```{r}
+cmieszkania$type=as.character(cmieszkania$type)
+
+cmieszkania$type=ifelse(cmieszkania$type=='','other',cmieszkania$type)
+
+table(cmieszkania$type)
+
+summary(cmieszkania)
+
+```
+
+##Zmiana danych jakościowych na liczbowe 
+
+OK, teraz wypadałoby zmienic jakościowe zmienne na liczbowe, no bo chyba
+sie zgodzimy że posiadanie balkonu wpływa na cene?
+
+Najpierw pobawmy sie has-ami:
+
+```{r}
+table(cmieszkania$hasBalcony)
+table(cmieszkania$hasSecurity)
+table(cmieszkania$hasParkingSpace)
+table(cmieszkania$hasStorageRoom)
+
+cmieszkania$hasBalcony=ifelse(cmieszkania$hasBalcony=='yes',1,0)
+cmieszkania$hasSecurity=ifelse(cmieszkania$hasSecurity=='yes',1,0)
+cmieszkania$hasParkingSpace=ifelse(cmieszkania$hasParkingSpace=='yes',1,0)
+cmieszkania$hasStorageRoom=ifelse(cmieszkania$hasStorageRoom=='yes',1,0)
+
+```
+
+W przypadku tej czwórki poniższej zróbmy dummy coding. Z has elevator to samo trzeba, bo są wartości NA, usuniecie to za duzo będzie, a zastopienie ich na siłe zmienną "no" to tworzenie nowej informacji
+
+```{r}
+table(cmieszkania$condition)
+table(cmieszkania$buildingMaterial)
+table(cmieszkania$ownership)
+table(cmieszkania$hasElevator)
+
+cmieszkania=cmieszkania%>%
+  mutate(
+    hasElevator_yes=case_when(
+      hasElevator=='yes'~1,
+      hasElevator!='yes'~0
+    )
+  )%>%
+  mutate(
+    hasElevator_no=case_when(
+      hasElevator=='no'~1,
+      hasElevator!='no'~0
+    )
+  )%>%
+  mutate(
+    premium_condition=case_when(
+      condition=='premium'~1,
+      condition!='premium'~0
+    )
+  )%>%
+  mutate(
+    low_condition=case_when(
+      condition=='low'~1,
+      condition!='low'~0
+    )
+  )%>%
+  mutate(
+    concreteslab=case_when(
+      buildingMaterial=='concreteSlab'~1,
+      buildingMaterial!='concreteSlab'~0
+    )
+  )%>%
+  mutate(
+    bricks=case_when(
+      buildingMaterial=='brick'~1,
+      buildingMaterial!='brick'~0
+    )
+  )%>%
+  mutate(
+    udzial_ow=case_when(
+      ownership=='udział'~1,
+      ownership!='udział'~0
+    )
+  )%>%
+  mutate(
+    condominium_ow=case_when(
+      ownership=='condominium'~1,
+      ownership!='condominium'~0
+    )
+  )%>%
+  mutate(
+    bOF_type=case_when(
+      type=='blockOfFlats'~1,
+      type!='blockOfFlats'~0
+    )
+  )%>%mutate(
+    apartment_type=case_when(
+      type=='apartmentBuilding'~1,
+      type!='apartmentBuilding'~0
+    )
+  )%>%
+  mutate(
+    tenement_type=case_when(
+      type=='tenement'~1,
+      type!='tenement'~0
+    )
+  )%>%
+  select(-hasElevator,-condition,-buildingMaterial,-ownership,-type)
+
+table(cmieszkania$city)
+  
+```
+
+
+Zostały jeszcze miasta... których jest z 15
+
+Spróbujmy zrobić dummycoding miast, dużo kolumn ale może coś wyjdzie
+
+```{r}
+
+miasta = model.matrix(~ city - 1, data = cmieszkania)
+cmieszkania = cbind(cmieszkania, miasta)
+
+```
+
+
+##Standaryzacja Z_Score
+
+
+Ok, teraz czas na standaryzja, najpierw niech będzie może z-score
+
+```{r}
+
+cmieszkania=cmieszkania%>%
+  select(-city,-cityrzeszow)
+
+cmieszkania_n=as.data.frame(lapply(cmieszkania,scale))
+
+```
+
+Ustawiam seed stały, aby potem porównywać to dziadostwo
+
+będzie to 6967
+
+
+
+# 3.Budowa modelu
+
+Najpierw, metodą łokcia spróbojmy znaleźć dobre jakieś k na początek
+
+```{r}
+
+elbow=numeric(25)
+
+
+for(k in (1:25)){
+  set.seed(6967)
+  elbow[k]=kmeans(cmieszkania_n,k,nstart = 20)$tot.withinss
+}
+
+
+df=data.frame('k'=seq(1,25,by=1),'homo'=elbow)
+
+
+rys=ggplot(data = df,aes(x=k))+
+  geom_point(aes(y=homo))+
+  labs(
+    x='k',
+    y='homogenicznosc (chyba w klastrach)'
+  )
+rys
+
+
+roznice=elbow[1:24]-elbow[2:25]
+
+which(roznice==min(roznice))
+
+roznice
+
+```
+
+Roznica homogenicznosci na początku jest bardzo duża, ale wydaje się stabilizować w okolicach k od 4 do 5, tam jest niewielkie zgięcię. Sprawdźmy klaster k=4
+
+```{r}
+set.seed(6967)
+klastry_z_score4=kmeans(cmieszkania_n,4)
+
+
+klastry_z_score4$size
+```
+
+
+
+```{r}
+
+klastry_z_score4$centers
+
+
+```
+
+
+Interpretacja w raporice
+
+
+#4. Ocena i dopracowanie modelu
+
+'Zgięcie" na wykresie wydaje się bardzo małę i ciężko mi powiedzieć czy zachodzi dokładnie przy k=4 czy też przy k=5 lub 6, sprawdźmy je zatem
+
+```{r}
+set.seed(6967)
+klastry_z_score5=kmeans(cmieszkania_n,5)
+
+klastry_z_score5$size
+```
+```{r}
+set.seed(6967)
+klastry_z_score6=kmeans(cmieszkania_n,6)
+klastry_z_score6$size
+klastry_z_score6$centers
+```
+Spwadze jesze k=7 for fun
+```{r}
+set.seed(6967)
+klastry_z_score7=kmeans(cmieszkania_n,7)
+klastry_z_score7$size
+klastry_z_score7$centers
+
+```
+
+
+nterpretacja na podstawie danych w notatniku:
+
+Spróbojmy zastowsować standaryzacje i zobaczyć jak wpłynie na dane
+
+## Normalizacja Min-Max
+
+```{r}
+
+normalizacja=function(x){
+  return((x-min(x))/(max(x)-min(x)))
+}
+
+
+cmieszkania_n2=as.data.frame(lapply(cmieszkania,normalizacja))
+```
+Najpierw  łokieta:
+
+```{r}
+elbow2=numeric(25)
+
+for(k in (1:25)){
+  set.seed(6967)
+  elbow2[k]=kmeans(cmieszkania_n2,k,nstart = 20)$tot.withinss
+}
+
+
+df2=data.frame('k'=seq(1,25,by=1),'homo'=elbow2)
+
+
+rys=ggplot(data = df2,aes(x=k))+
+  geom_point(aes(y=homo))+
+  labs(
+    x='k',
+    y='homogenicznosc (chyba w klastrach)'
+  )
+rys
+
+
+roznice2=elbow2[1:24]-elbow2[2:25]
+
+which(roznice2==min(roznice2))
+
+roznice2
+```
+
+Tu łokieć napewno jest wyraźniejszy, sprawdzmy k=6 na początek
+
+```{r}
+set.seed(6967)
+klastry_min_max6=kmeans(cmieszkania_n2,6)
+
+klastry_min_max6$size
+klastry_min_max6$centers
+```
+
+
+Zobaczmy k=7
+
+
+
+
+```{r}
+set.seed(6967)
+klastry_min_max7=kmeans(cmieszkania_n2,7)
+
+
+klastry_min_max7$size
+klastry_min_max7$centers
+```
+
+nim mniejsze liczby tym wieksze roznice miedzy wczesniejsza
+normalizacja. nie sa to roznice, ktore mialyby znaczacy wplyw na zmiane
+przyporzadkowania, ale jednak sa widoczne bardziej niz przy
+klasteryzacji dla 4
+
+i k=5
+```{r}
+set.seed(6967)
+klastry_min_max5=kmeans(cmieszkania_n2,5)
+
+
+klastry_min_max5$size
+klastry_min_max5$centers
+centers = klastry_min_max5$centers
+
+```
+
+
+```{r}
+mean(cmieszkania_n2$centreDistance)
+mean(cmieszkania_n$centreDistance)
+
+set.seed(6967)
+klastry_min_max8=kmeans(cmieszkania_n2,8)
+
+
+klastry_min_max8$size
+klastry_min_max8$centers
+```
+
+
+8 zddcydowanie za dużo
+
